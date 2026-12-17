@@ -1,0 +1,111 @@
+name: Build and release
+
+# Jeder Push auf main baut den Dienst und veröffentlicht ein Release mit automatisch angelegtem Tag
+# (vMAJOR.MINOR.RUN). MAJOR.MINOR stammen aus <Version> in der csproj, RUN ist die Nummer des Workflow-Laufs.
+# Alle Jobs laufen auf GitHub-gehosteten Runnern (ubuntu-latest bzw. windows-latest, x64).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Nur ein Lauf gleichzeitig, damit sich zwei Pushes nicht in die Quere kommen.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: 'true'
+  DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+
+jobs:
+  version:
+    name: Version bestimmen
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: v
+        shell: bash
+        run: |
+          base=$(grep -oP '(?<=<Version>)\d+\.\d+' src/AdaptiveBrightness/AdaptiveBrightness.csproj | head -1)
+          base=${base:-1.0}
+          echo "version=${base}.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.rid }})
+    needs: version
+    # win-arm64 wird auf dem x64-Runner gebaut (self-contained, kein nativer ARM64-Compiler nötig).
+    runs-on: windows-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        rid: [win-x64, win-arm64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      # Ein ungültiges Manifest (z. B. zwei Bindestriche in einem XML-Kommentar) führt dazu, dass Windows die EXE
+      # mit "Nebeneinander-Konfiguration ist falsch" nicht startet. Deshalb bricht der Build hier früh ab.
+      - name: Validate app.manifest
+        shell: pwsh
+        run: |
+          $path = Join-Path $PWD 'src/AdaptiveBrightness/app.manifest'
+          try { [xml](Get-Content -Raw -Encoding UTF8 $path) | Out-Null }
+          catch { throw "app.manifest ist kein gültiges XML: $($_.Exception.Message)" }
+          Write-Host 'app.manifest is well-formed.'
+
+      - name: Publish (self-contained single file)
+        shell: pwsh
+        run: |
+          dotnet publish src/AdaptiveBrightness/AdaptiveBrightness.csproj -c Release -r ${{ matrix.rid }} `
+            -p:PublishSingleFile=true -p:Version=${{ needs.version.outputs.version }} -o publish/${{ matrix.rid }}
+          if ($LASTEXITCODE -ne 0) { throw "dotnet publish ist fehlgeschlagen (Exitcode $LASTEXITCODE)" }
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $dir = "package/AdaptiveBrightness-${{ matrix.rid }}"
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          Copy-Item publish/${{ matrix.rid }}/AdaptiveBrightness.exe $dir
+          Copy-Item scripts/Install-AdaptiveBrightness.ps1 $dir
+          Copy-Item README.md $dir
+          Copy-Item LICENSE $dir
+          Compress-Archive -Path "$dir/*" -DestinationPath "AdaptiveBrightness-${{ matrix.rid }}.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AdaptiveBrightness-${{ matrix.rid }}
+          path: AdaptiveBrightness-${{ matrix.rid }}.zip
+          if-no-files-found: error
+
+  release:
+    name: Release veröffentlichen
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    # Schreibrechte hat nur dieser Job.
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      # gh legt den Tag v<Version> auf dem gepushten Commit an und veröffentlicht das Release in einem Schritt.
+      - name: Create tag and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v${{ needs.version.outputs.version }}" dist/*.zip \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --title "AutoLux v${{ needs.version.outputs.version }}" \
+            --generate-notes
